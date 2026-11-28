@@ -1,0 +1,653 @@
+# expr-lang: a small, side-effect free expression language (CEL subset) for
+# configuration and policy conditions. Expressions cannot define functions,
+# loop unboundedly or touch anything outside the supplied environment.
+#
+# AST nodes are dicts with an "op" key:
+#   lit, id, list, map, sel, idx, un, bin, and, or, cond, call, macro, has
+
+# -- Limits --
+
+def _expr_max_source():
+  4096
+end
+
+def _expr_max_tokens():
+  1000
+end
+
+def _expr_max_depth():
+  32
+end
+
+# -- Lexer --
+
+def _expr_at(cs, i):
+  if (i < len(cs)): cs[i] else: ""
+end
+
+def _expr_is_digit(c):
+  c != "" && is_regex_match(c, "^[0-9]$")
+end
+
+def _expr_is_ident_start(c):
+  c != "" && is_regex_match(c, "^[A-Za-z_]$")
+end
+
+def _expr_is_ident_char(c):
+  c != "" && is_regex_match(c, "^[A-Za-z0-9_]$")
+end
+
+def _expr_hex_to_int(hex):
+  fold(to_array(downcase(hex)), 0, ->(acc, c): acc * 16 + index("0123456789abcdef", c);)
+end
+
+# Reads the escape sequence starting at s[i] == "\\". Returns [text, next_index].
+def _expr_read_escape(s, i):
+  let e = _expr_at(s, i + 1)
+  | if (e == "n"): ["\n", i + 2]
+    elif (e == "r"): ["\r", i + 2]
+    elif (e == "t"): ["\t", i + 2]
+    elif (e == "\\"): ["\\", i + 2]
+    elif (e == "\""): ["\"", i + 2]
+    elif (e == "'"): ["'", i + 2]
+    elif (e == "u"):
+      do
+        let h = join(slice(s, i + 2, i + 6), "")
+        | if (len(h) == 4 && is_regex_match(h, "^[0-9A-Fa-f]{4}$") && !is_regex_match(h, "^[dD][89A-Fa-f]")):
+            [implode([_expr_hex_to_int(h)]), i + 6]
+          else:
+            error("expr: invalid unicode escape")
+      end
+    else:
+      error("expr: invalid escape sequence: \\" + e)
+end
+
+def _expr_lex(src):
+  if (len(src) > _expr_max_source()): error("expr: expression too long")
+  | let cs = to_array(src)
+  | let n = len(cs)
+  | var pos = 0
+  | var tokens = []
+  | let _ = while (pos < n):
+      let c = cs[pos]
+      | let c2 = _expr_at(cs, pos + 1)
+      | if (c == " " || c == "\t" || c == "\r" || c == "\n"):
+          do pos += 1 | tokens end
+        elif (c == "\"" || c == "'"):
+          do
+            var buf = ""
+            | var closed = false
+            | let start = pos
+            | pos += 1
+            | let _ = while (pos < n && !closed):
+                          if (cs[pos] == c):
+                            do closed = true | pos += 1 | buf end
+                          elif (cs[pos] == "\\"):
+                            do
+                              let r = _expr_read_escape(cs, pos)
+                              | buf = buf + r[0]
+                              | pos = r[1]
+                              | buf
+                            end
+                          else:
+                            do buf = buf + cs[pos] | pos += 1 | buf end
+                        end
+            | if (!closed): error("expr: unterminated string at position " + to_string(start))
+            | tokens += [{"t": "str", "v": buf, "pos": start}]
+            | tokens
+          end
+        elif (_expr_is_digit(c)):
+          do
+            let start = pos
+            | let _ = while (_expr_is_digit(_expr_at(cs, pos))): pos += 1 end
+            | let _ = if (_expr_at(cs, pos) == "." && _expr_is_digit(_expr_at(cs, pos + 1))):
+                          do
+                            pos += 1
+                            | let _ = while (_expr_is_digit(_expr_at(cs, pos))): pos += 1 end
+                            | pos
+                          end
+                        else: pos
+            | tokens += [{"t": "num", "v": to_number(join(slice(cs, start, pos), "")), "pos": start}]
+            | tokens
+          end
+        elif (_expr_is_ident_start(c)):
+          do
+            let start = pos
+            | let _ = while (_expr_is_ident_char(_expr_at(cs, pos))): pos += 1 end
+            | tokens += [{"t": "id", "v": join(slice(cs, start, pos), ""), "pos": start}]
+            | tokens
+          end
+        elif ((c == "=" && c2 == "=") || (c == "!" && c2 == "=") || (c == "<" && c2 == "=") || (c == ">" && c2 == "=") || (c == "&" && c2 == "&") || (c == "|" && c2 == "|")):
+          do tokens += [{"t": "p", "v": c + c2, "pos": pos}] | pos += 2 | tokens end
+        elif (contains(["(", ")", "{", "}", "[", "]", ",", ".", ":", "?", "<", ">", "!", "+", "-", "*", "/", "%"], c)):
+          do tokens += [{"t": "p", "v": c, "pos": pos}] | pos += 1 | tokens end
+        else:
+          error("expr: unexpected character '" + c + "' at position " + to_string(pos))
+      | if (len(tokens) > _expr_max_tokens()): error("expr: expression too long")
+    end
+  | _expr_check_depth(tokens)
+  | tokens
+end
+
+# Rejects deeply nested brackets so the parser and evaluator stay shallow.
+def _expr_check_depth(tokens):
+  fold(tokens, 0, fn(d, t):
+      if (t["t"] == "p" && contains(["(", "[", "{"], t["v"])):
+        do
+          if (d + 1 > _expr_max_depth()): error("expr: expression nested too deeply")
+          | d + 1
+        end
+      elif (t["t"] == "p" && contains([")", "]", "}"], t["v"])): d - 1
+      else: d
+    ;)
+end
+
+# -- Token helpers --
+
+def _expr_tok(tokens, pos):
+  if (pos < len(tokens)): tokens[pos]
+  else: {"t": "eof", "v": "", "pos": if (is_empty(tokens)): 0 else: len(tokens)}
+end
+
+def _expr_describe(tok):
+  if (tok["t"] == "eof"): "end of input"
+  elif (tok["t"] == "str"): "\"" + tok["v"] + "\""
+  else: to_string(tok["v"])
+end
+
+def _expr_fail(tokens, pos, msg):
+  let tok = _expr_tok(tokens, pos)
+  | error("expr: " + msg + ", got " + _expr_describe(tok) + " (token " + to_string(pos) + ")")
+end
+
+def _expr_is_p(tokens, pos, v):
+  let tok = _expr_tok(tokens, pos)
+  | tok["t"] == "p" && tok["v"] == v
+end
+
+def _expr_is_id(tokens, pos, v):
+  let tok = _expr_tok(tokens, pos)
+  | tok["t"] == "id" && tok["v"] == v
+end
+
+def _expr_expect_p(tokens, pos, v):
+  if (_expr_is_p(tokens, pos, v)): pos + 1
+  else: _expr_fail(tokens, pos, "expected '" + v + "'")
+end
+
+def _expr_reserved(name):
+  contains(["true", "false", "null", "in"], name)
+end
+
+# Allowed argument counts (receiver included) of each builtin function.
+def _expr_arity(name):
+  let table = {
+    "size": [1], "int": [1], "double": [1], "string": [1], "type": [1],
+    "contains": [2], "startsWith": [2], "endsWith": [2], "matches": [2],
+    "lowerAscii": [1], "upperAscii": [1], "trim": [1], "split": [2], "join": [1, 2]
+  }
+  | table[name]
+end
+
+def _expr_is_macro(name):
+  contains(["exists", "all", "exists_one", "map", "filter"], name)
+end
+
+# -- Parser --
+
+# Parses `Expr (, Expr)* close` after the opening token. Returns [pos_after_close, items].
+def _expr_p_exprs(tokens, pos, close):
+  if (_expr_is_p(tokens, pos, close)):
+    [pos + 1, []]
+  else:
+    do
+      var cur = pos
+      | var items = []
+      | var done = false
+      | let _ = while (!done):
+                    let r = _expr_p_expr(tokens, cur)
+                    | items += [r[1]]
+                    | cur = r[0]
+                    | if (_expr_is_p(tokens, cur, ",")): do cur += 1 | done = _expr_is_p(tokens, cur, close) | items end
+                      else: do done = true | items end
+                  end
+      | [_expr_expect_p(tokens, cur, close), items]
+    end
+end
+
+def _expr_p_map(tokens, pos):
+  if (_expr_is_p(tokens, pos, "}")):
+    [pos + 1, {"op": "map", "entries": []}]
+  else:
+    do
+      var cur = pos
+      | var entries = []
+      | var done = false
+      | let _ = while (!done):
+                    let k = _expr_p_expr(tokens, cur)
+                    | let v = _expr_p_expr(tokens, _expr_expect_p(tokens, k[0], ":"))
+                    | entries += [[k[1], v[1]]]
+                    | cur = v[0]
+                    | if (_expr_is_p(tokens, cur, ",")): do cur += 1 | done = _expr_is_p(tokens, cur, "}") | entries end
+                      else: do done = true | entries end
+                  end
+      | [_expr_expect_p(tokens, cur, "}"), {"op": "map", "entries": entries}]
+    end
+end
+
+def _expr_call(tokens, pos, name, args):
+  let arity = _expr_arity(name)
+  | if (arity == None): _expr_fail(tokens, pos, "unknown function: " + name)
+    elif (!contains(arity, len(args))): _expr_fail(tokens, pos, "wrong number of arguments for " + name)
+    else: {"op": "call", "name": name, "args": args}
+end
+
+def _expr_p_primary(tokens, pos):
+  let tok = _expr_tok(tokens, pos)
+  | let t = tok["t"]
+  | if (t == "num" || t == "str"): [pos + 1, {"op": "lit", "v": tok["v"]}]
+    elif (t == "id" && tok["v"] == "true"): [pos + 1, {"op": "lit", "v": true}]
+    elif (t == "id" && tok["v"] == "false"): [pos + 1, {"op": "lit", "v": false}]
+    elif (t == "id" && tok["v"] == "null"): [pos + 1, {"op": "lit", "v": None}]
+    elif (t == "id" && _expr_reserved(tok["v"])): _expr_fail(tokens, pos, "expected expression")
+    elif (t == "id" && tok["v"] == "has" && _expr_is_p(tokens, pos + 1, "(")):
+      do
+        let a = _expr_p_exprs(tokens, pos + 2, ")")
+        | if (len(a[1]) != 1 || a[1][0]["op"] != "sel"): _expr_fail(tokens, pos, "has() takes a field selection such as has(a.b)")
+        | [a[0], {"op": "has", "obj": a[1][0]["obj"], "name": a[1][0]["name"]}]
+      end
+    elif (t == "id" && _expr_is_p(tokens, pos + 1, "(")):
+      do
+        let a = _expr_p_exprs(tokens, pos + 2, ")")
+        | [a[0], _expr_call(tokens, pos, tok["v"], a[1])]
+      end
+    elif (t == "id"): [pos + 1, {"op": "id", "name": tok["v"]}]
+    elif (t == "p" && tok["v"] == "("):
+      do
+        let r = _expr_p_expr(tokens, pos + 1)
+        | [_expr_expect_p(tokens, r[0], ")"), r[1]]
+      end
+    elif (t == "p" && tok["v"] == "["):
+      do
+        let r = _expr_p_exprs(tokens, pos + 1, "]")
+        | [r[0], {"op": "list", "items": r[1]}]
+      end
+    elif (t == "p" && tok["v"] == "{"):
+      _expr_p_map(tokens, pos + 1)
+    else:
+      _expr_fail(tokens, pos, "expected expression")
+end
+
+# Applies `.field`, `.method(args)` and `[index]` suffixes to base.
+def _expr_p_access(tokens, pos, base):
+  var cur = pos
+  | var acc = base
+  | var done = false
+  | let _ = while (!done):
+                if (_expr_is_p(tokens, cur, ".")):
+                  do
+                    let name_tok = _expr_tok(tokens, cur + 1)
+                    | if (name_tok["t"] != "id" || _expr_reserved(name_tok["v"])): _expr_fail(tokens, cur + 1, "expected field or method name")
+                    | if (_expr_is_p(tokens, cur + 2, "(")):
+                        do
+                          let a = _expr_p_exprs(tokens, cur + 3, ")")
+                          | if (_expr_is_macro(name_tok["v"])):
+                              do
+                                if (len(a[1]) != 2 || a[1][0]["op"] != "id"): _expr_fail(tokens, cur + 1, name_tok["v"] + "() takes a variable name and an expression")
+                                | acc = {"op": "macro", "name": name_tok["v"], "range": acc, "var": a[1][0]["name"], "body": a[1][1]}
+                                | acc
+                              end
+                            else:
+                              do acc = _expr_call(tokens, cur + 1, name_tok["v"], [acc] + a[1]) | acc end
+                          | cur = a[0]
+                          | acc
+                        end
+                      else:
+                        do acc = {"op": "sel", "obj": acc, "name": name_tok["v"]} | cur += 2 | acc end
+                  end
+                elif (_expr_is_p(tokens, cur, "[")):
+                  do
+                    let r = _expr_p_expr(tokens, cur + 1)
+                    | acc = {"op": "idx", "obj": acc, "index": r[1]}
+                    | cur = _expr_expect_p(tokens, r[0], "]")
+                    | acc
+                  end
+                else:
+                  do done = true | acc end
+              end
+  | [cur, acc]
+end
+
+def _expr_p_unary(tokens, pos):
+  if (_expr_is_p(tokens, pos, "!") || _expr_is_p(tokens, pos, "-")):
+    do
+      let op = _expr_tok(tokens, pos)["v"]
+      | let r = _expr_p_unary(tokens, pos + 1)
+      | [r[0], {"op": "un", "o": op, "arg": r[1]}]
+    end
+  else:
+    do
+      let r = _expr_p_primary(tokens, pos)
+      | _expr_p_access(tokens, r[0], r[1])
+    end
+end
+
+def _expr_p_mult(tokens, pos):
+  let r = _expr_p_unary(tokens, pos)
+  | var cur = r[0]
+  | var acc = r[1]
+  | let _ = while (_expr_is_p(tokens, cur, "*") || _expr_is_p(tokens, cur, "/") || _expr_is_p(tokens, cur, "%")):
+                let op = _expr_tok(tokens, cur)["v"]
+                | let rr = _expr_p_unary(tokens, cur + 1)
+                | cur = rr[0]
+                | acc = {"op": "bin", "o": op, "l": acc, "r": rr[1]}
+              end
+  | [cur, acc]
+end
+
+def _expr_p_add(tokens, pos):
+  let r = _expr_p_mult(tokens, pos)
+  | var cur = r[0]
+  | var acc = r[1]
+  | let _ = while (_expr_is_p(tokens, cur, "+") || _expr_is_p(tokens, cur, "-")):
+                let op = _expr_tok(tokens, cur)["v"]
+                | let rr = _expr_p_mult(tokens, cur + 1)
+                | cur = rr[0]
+                | acc = {"op": "bin", "o": op, "l": acc, "r": rr[1]}
+              end
+  | [cur, acc]
+end
+
+def _expr_is_relop(tokens, pos):
+  let tok = _expr_tok(tokens, pos)
+  | (tok["t"] == "p" && contains(["==", "!=", "<", "<=", ">", ">="], tok["v"])) || (tok["t"] == "id" && tok["v"] == "in")
+end
+
+def _expr_p_relation(tokens, pos):
+  let r = _expr_p_add(tokens, pos)
+  | var cur = r[0]
+  | var acc = r[1]
+  | let _ = while (_expr_is_relop(tokens, cur)):
+                let op = _expr_tok(tokens, cur)["v"]
+                | let rr = _expr_p_add(tokens, cur + 1)
+                | cur = rr[0]
+                | acc = {"op": "bin", "o": op, "l": acc, "r": rr[1]}
+              end
+  | [cur, acc]
+end
+
+def _expr_p_and(tokens, pos):
+  let r = _expr_p_relation(tokens, pos)
+  | var cur = r[0]
+  | var acc = r[1]
+  | let _ = while (_expr_is_p(tokens, cur, "&&")):
+                let rr = _expr_p_relation(tokens, cur + 1)
+                | cur = rr[0]
+                | acc = {"op": "and", "l": acc, "r": rr[1]}
+              end
+  | [cur, acc]
+end
+
+def _expr_p_or(tokens, pos):
+  let r = _expr_p_and(tokens, pos)
+  | var cur = r[0]
+  | var acc = r[1]
+  | let _ = while (_expr_is_p(tokens, cur, "||")):
+                let rr = _expr_p_and(tokens, cur + 1)
+                | cur = rr[0]
+                | acc = {"op": "or", "l": acc, "r": rr[1]}
+              end
+  | [cur, acc]
+end
+
+def _expr_p_expr(tokens, pos):
+  let c = _expr_p_or(tokens, pos)
+  | if (_expr_is_p(tokens, c[0], "?")):
+      do
+        let t = _expr_p_or(tokens, c[0] + 1)
+        | let f = _expr_p_expr(tokens, _expr_expect_p(tokens, t[0], ":"))
+        | [f[0], {"op": "cond", "c": c[1], "t": t[1], "f": f[1]}]
+      end
+    else: c
+end
+
+# Parses an expression into its AST. Raises an error on invalid syntax.
+def expr_parse(src):
+  let tokens = _expr_lex(src)
+  | let r = _expr_p_expr(tokens, 0)
+  | if (r[0] < len(tokens)): _expr_fail(tokens, r[0], "unexpected token")
+    else: r[1]
+end
+
+# -- Evaluator --
+
+def _expr_type(v):
+  let t = type(v)
+  | if (t == "number"): "number"
+    elif (t == "string"): "string"
+    elif (t == "bool"): "bool"
+    elif (t == "array"): "list"
+    elif (t == "dict"): "map"
+    elif (t == "None"): "null"
+    else: t
+end
+
+def _expr_need_bool(v, what):
+  if (type(v) != "bool"): error("expr: " + what + " expects a bool, got " + _expr_type(v)) else: v
+end
+
+def _expr_need_num(v, what):
+  if (type(v) != "number"): error("expr: " + what + " expects a number, got " + _expr_type(v)) else: v
+end
+
+def _expr_need_str(v, what):
+  if (type(v) != "string"): error("expr: " + what + " expects a string, got " + _expr_type(v)) else: v
+end
+
+def _expr_need_list(v, what):
+  if (type(v) != "array"): error("expr: " + what + " expects a list, got " + _expr_type(v)) else: v
+end
+
+# Evaluates n, returning {"__expr_error": message} instead of raising.
+def _expr_try(n, env):
+  try: _expr_eval(n, env) catch(e): {"__expr_error": e["message"]}
+end
+
+def _expr_is_err(v):
+  type(v) == "dict" && contains(keys(v), "__expr_error")
+end
+
+def _expr_raise(v):
+  error(v["__expr_error"])
+end
+
+def _expr_has_key(m, k):
+  contains(keys(m), k)
+end
+
+def _expr_compare(o, a, b):
+  if ((type(a) == "number" && type(b) == "number") || (type(a) == "string" && type(b) == "string")):
+    if (o == "<"): a < b
+    elif (o == "<="): a <= b
+    elif (o == ">"): a > b
+    else: a >= b
+  else:
+    error("expr: cannot compare " + _expr_type(a) + " with " + _expr_type(b))
+end
+
+def _expr_in(a, b):
+  if (type(b) == "array"): contains(b, a)
+  elif (type(b) == "dict"): _expr_has_key(b, _expr_need_str(a, "'in' on a map"))
+  else: error("expr: 'in' expects a list or map, got " + _expr_type(b))
+end
+
+def _expr_binary(o, a, b):
+  if (o == "=="): a == b
+  elif (o == "!="): a != b
+  elif (o == "<" || o == "<=" || o == ">" || o == ">="): _expr_compare(o, a, b)
+  elif (o == "in"): _expr_in(a, b)
+  elif (o == "+"):
+    if (type(a) == "number" && type(b) == "number"): a + b
+    elif (type(a) == "string" && type(b) == "string"): a + b
+    elif (type(a) == "array" && type(b) == "array"): a + b
+    else: error("expr: cannot add " + _expr_type(a) + " and " + _expr_type(b))
+  else:
+    do
+      let x = _expr_need_num(a, "'" + o + "'")
+      | let y = _expr_need_num(b, "'" + o + "'")
+      | if (o == "-"): x - y
+        elif (o == "*"): x * y
+        elif (y == 0): error("expr: division by zero")
+        elif (o == "/"): x / y
+        else: x % y
+    end
+end
+
+def _expr_select(obj, name):
+  if (type(obj) != "dict"): error("expr: cannot select '" + name + "' from " + _expr_type(obj))
+  elif (!_expr_has_key(obj, name)): error("expr: no such key: " + name)
+  else: obj[name]
+end
+
+def _expr_index(obj, i):
+  if (type(obj) == "array"):
+    do
+      let k = _expr_need_num(i, "list index")
+      | if (k != floor(k) || k < 0 || k >= len(obj)): error("expr: index out of range: " + to_string(k))
+        else: obj[k]
+    end
+  elif (type(obj) == "dict"): _expr_select(obj, _expr_need_str(i, "map index"))
+  else: error("expr: cannot index " + _expr_type(obj))
+end
+
+def _expr_to_int(v):
+  if (type(v) == "number"): trunc(v)
+  elif (type(v) == "string"):
+    if (is_regex_match(v, "^-?[0-9]+(\\.[0-9]+)?$")): trunc(to_number(v)) else: error("expr: cannot convert \"" + v + "\" to int")
+  elif (type(v) == "bool"): if (v): 1 else: 0
+  else: error("expr: cannot convert " + _expr_type(v) + " to int")
+end
+
+def _expr_to_double(v):
+  if (type(v) == "number"): v
+  elif (type(v) == "string"):
+    if (is_regex_match(v, "^-?[0-9]+(\\.[0-9]+)?$")): to_number(v) else: error("expr: cannot convert \"" + v + "\" to double")
+  else: error("expr: cannot convert " + _expr_type(v) + " to double")
+end
+
+def _expr_to_string(v):
+  if (type(v) == "string"): v
+  elif (type(v) == "number" || type(v) == "bool"): to_string(v)
+  else: error("expr: cannot convert " + _expr_type(v) + " to string")
+end
+
+def _expr_size(v):
+  if (type(v) == "string" || type(v) == "array" || type(v) == "dict"): len(v)
+  else: error("expr: size() expects a string, list or map, got " + _expr_type(v))
+end
+
+def _expr_contains(a, b):
+  if (type(a) == "string"): contains(a, _expr_need_str(b, "contains()"))
+  else: contains(_expr_need_list(a, "contains()"), b)
+end
+
+def _expr_call_fn(name, a):
+  if (name == "size"): _expr_size(a[0])
+  elif (name == "int"): _expr_to_int(a[0])
+  elif (name == "double"): _expr_to_double(a[0])
+  elif (name == "string"): _expr_to_string(a[0])
+  elif (name == "type"): _expr_type(a[0])
+  elif (name == "contains"): _expr_contains(a[0], a[1])
+  elif (name == "startsWith"): starts_with(_expr_need_str(a[0], name), _expr_need_str(a[1], name))
+  elif (name == "endsWith"): ends_with(_expr_need_str(a[0], name), _expr_need_str(a[1], name))
+  elif (name == "matches"): is_regex_match(_expr_need_str(a[0], name), _expr_need_str(a[1], name))
+  elif (name == "lowerAscii"): downcase(_expr_need_str(a[0], name))
+  elif (name == "upperAscii"): upcase(_expr_need_str(a[0], name))
+  elif (name == "trim"): trim(_expr_need_str(a[0], name))
+  elif (name == "split"): split(_expr_need_str(a[0], name), _expr_need_str(a[1], name))
+  elif (name == "join"):
+    join(map(_expr_need_list(a[0], name), fn(x): _expr_need_str(x, "join()");), if (len(a) == 2): _expr_need_str(a[1], name) else: "")
+  else: error("expr: unknown function: " + name)
+end
+
+def _expr_macro(n, env):
+  let items = _expr_range(_expr_eval(n["range"], env), n["name"])
+  | let v = n["var"]
+  | let name = n["name"]
+  | let test = fn(x): _expr_need_bool(_expr_eval(n["body"], set(env, v, x)), name);
+  | if (name == "map"): map(items, fn(x): _expr_eval(n["body"], set(env, v, x));)
+    elif (name == "filter"): filter(items, test)
+    elif (name == "exists"): _expr_exists(items, test)
+    elif (name == "all"): !_expr_exists(items, fn(x): !test(x);)
+    else: len(filter(items, test)) == 1
+end
+
+# Iterates a list, or the keys of a map.
+def _expr_range(v, what):
+  if (type(v) == "array"): v
+  elif (type(v) == "dict"): keys(v)
+  else: error("expr: " + what + "() expects a list or map, got " + _expr_type(v))
+end
+
+def _expr_exists(items, test):
+  !is_empty(filter(items, test))
+end
+
+def _expr_eval(n, env):
+  let op = n["op"]
+  | if (op == "lit"): n["v"]
+    elif (op == "id"):
+      if (_expr_has_key(env, n["name"])): env[n["name"]]
+      else: error("expr: undeclared reference: " + n["name"])
+    elif (op == "list"): map(n["items"], fn(x): _expr_eval(x, env);)
+    elif (op == "map"):
+      fold(n["entries"], dict(), fn(acc, e):
+        do
+          let k = _expr_need_str(_expr_eval(e[0], env), "map key")
+          | if (_expr_has_key(acc, k)): error("expr: duplicate map key: " + k) else: set(acc, k, _expr_eval(e[1], env))
+        end
+      ;)
+    elif (op == "sel"): _expr_select(_expr_eval(n["obj"], env), n["name"])
+    elif (op == "idx"): _expr_index(_expr_eval(n["obj"], env), _expr_eval(n["index"], env))
+    elif (op == "has"):
+      do
+        let o = _expr_eval(n["obj"], env)
+        | if (type(o) != "dict"): error("expr: has() expects a map, got " + _expr_type(o))
+          else: _expr_has_key(o, n["name"])
+      end
+    elif (op == "un"):
+      if (n["o"] == "!"): !_expr_need_bool(_expr_eval(n["arg"], env), "'!'")
+      else: 0 - _expr_need_num(_expr_eval(n["arg"], env), "unary '-'")
+    elif (op == "bin"): _expr_binary(n["o"], _expr_eval(n["l"], env), _expr_eval(n["r"], env))
+    elif (op == "and" || op == "or"):
+      do
+        let l = _expr_try(n["l"], env)
+        | let short = op == "or"
+        | if (!_expr_is_err(l) && _expr_need_bool(l, "'" + n["op"] + "'") == short): short
+          else:
+            do
+              let r = _expr_try(n["r"], env)
+              | if (!_expr_is_err(r) && _expr_need_bool(r, "'" + n["op"] + "'") == short): short
+                elif (_expr_is_err(l)): _expr_raise(l)
+                elif (_expr_is_err(r)): _expr_raise(r)
+                else: !short
+            end
+      end
+    elif (op == "cond"):
+      if (_expr_need_bool(_expr_eval(n["c"], env), "'?:'")): _expr_eval(n["t"], env) else: _expr_eval(n["f"], env)
+    elif (op == "call"): _expr_call_fn(n["name"], map(n["args"], fn(x): _expr_eval(x, env);))
+    elif (op == "macro"): _expr_macro(n, env)
+    else: error("expr: invalid AST node")
+end
+
+# Evaluates an expression (source text or a parsed AST) against `env`, a map of variables.
+def expr_eval(expr, env):
+  if (type(env) != "dict"): error("expr: environment must be a map")
+  | let ast = if (type(expr) == "string"): expr_parse(expr) else: expr
+  | _expr_eval(ast, env)
+end
+
+# Evaluates a condition and requires a boolean result.
+def expr_test(expr, env):
+  _expr_need_bool(expr_eval(expr, env), "the condition")
+end
